@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
+import { inflateSync } from "node:zlib";
 import { GoogleGenAI, type Content } from "@google/genai";
 
 export const maxDuration = 60;
 
 const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB
 const MAX_HISTORY_MESSAGES = 10;
-const MAX_DOCUMENT_CHARS = 350_000;
 const MAX_GROQ_DOCUMENT_CHARS = 14_000;
 const MAX_GROQ_HISTORY_MESSAGES = 4;
 
@@ -20,53 +20,7 @@ const GROQ_MODEL_FALLBACK_CHAIN = [
   "allam-2-7b",
 ] as const;
 
-const MODEL_FALLBACK_CHAIN = ["gemini-2.5-flash"] as const;
-
-function sanitizeEnvKey(raw: string | undefined): string {
-  if (!raw) return "";
-  return raw.trim().replace(/^["']|["']$/g, "").trim();
-}
-
-function formatModelLabel(provider: "gemini" | "groq", model: string): string {
-  const knownLabels: Record<string, string> = {
-    "gemini-2.5-flash": "Gemini 2.5 Flash",
-    "gemini-3.8-flash": "Gemini 3.8 Flash",
-    "gemini-2.5-flash-lite": "Gemini 2.5 Flash-Lite",
-    "llama-3.1-8b-instant": "Llama 3.1 8B (Groq)",
-    "llama-3.3-70b-versatile": "Llama 3.3 70B (Groq)",
-    "openai/gpt-oss-120b": "GPT-OSS 120B (Groq)",
-    "openai/gpt-oss-20b": "GPT-OSS 20B (Groq)",
-    "qwen/qwen3.8-27b": "Qwen 3.8 27B (Groq)",
-    "allam-2-7b": "ALLaM 2 7B (Groq)",
-  };
-
-  if (knownLabels[model]) {
-    return knownLabels[model];
-  }
-  return provider === "groq" ? `${model} (Groq)` : model;
-}
-
-function extractCompactErrorReason(error: unknown): string {
-  const status = getErrorStatus(error);
-  const raw = error instanceof Error ? error.message : String(error);
-
-  let cleanMessage = raw;
-  try {
-    const parsed = JSON.parse(raw) as {
-      error?: { message?: string; status?: string; code?: number };
-    };
-    if (parsed?.error?.message) {
-      cleanMessage = parsed.error.message;
-    }
-  } catch {
-    // Plain text error message
-  }
-
-  const singleLine = cleanMessage.replace(/\s+/g, " ").trim();
-  const clipped =
-    singleLine.length > 180 ? `${singleLine.slice(0, 180)}...` : singleLine;
-  return status !== undefined ? `HTTP ${status}: ${clipped}` : clipped;
-}
+const GEMINI_MODEL_FALLBACK_CHAIN = ["gemini-2.5-flash"] as const;
 
 interface IncomingHistoryMessage {
   role: string;
@@ -91,12 +45,56 @@ interface GroqChatResponse {
   };
 }
 
+function sanitizeEnvKey(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw.trim().replace(/^["']|["']$/g, "").trim();
+}
+
+function formatModelLabel(provider: "gemini" | "groq", model: string): string {
+  const knownLabels: Record<string, string> = {
+    "gemini-2.5-flash": "Gemini 2.5 Flash",
+    "llama-3.1-8b-instant": "Llama 3.1 8B (Groq)",
+    "llama-3.3-70b-versatile": "Llama 3.3 70B (Groq)",
+    "openai/gpt-oss-120b": "GPT-OSS 120B (Groq)",
+    "openai/gpt-oss-20b": "GPT-OSS 20B (Groq)",
+    "qwen/qwen3.8-27b": "Qwen 3.8 27B (Groq)",
+    "allam-2-7b": "ALLaM 2 7B (Groq)",
+  };
+
+  if (knownLabels[model]) {
+    return knownLabels[model];
+  }
+  return provider === "groq" ? `${model} (Groq)` : model;
+}
+
 function getErrorStatus(error: unknown): number | undefined {
   if (typeof error === "object" && error !== null && "status" in error) {
     const status = (error as { status?: unknown }).status;
     if (typeof status === "number") return status;
   }
   return undefined;
+}
+
+function extractCompactErrorReason(error: unknown): string {
+  const status = getErrorStatus(error);
+  const raw = error instanceof Error ? error.message : String(error);
+
+  let cleanMessage = raw;
+  try {
+    const parsed = JSON.parse(raw) as {
+      error?: { message?: string; status?: string; code?: number };
+    };
+    if (parsed?.error?.message) {
+      cleanMessage = parsed.error.message;
+    }
+  } catch {
+    // Plain text error message
+  }
+
+  const singleLine = cleanMessage.replace(/\s+/g, " ").trim();
+  const clipped =
+    singleLine.length > 180 ? `${singleLine.slice(0, 180)}...` : singleLine;
+  return status !== undefined ? `HTTP ${status}: ${clipped}` : clipped;
 }
 
 function isRateLimitError(error: unknown): boolean {
@@ -176,15 +174,220 @@ function parseHistory(
   }
 }
 
-function buildSystemInstruction(
+function estimatePdfPageCount(buffer: Buffer): number {
+  const raw = buffer.toString("latin1");
+  const countMatches = raw.match(/\/Type\s*\/Page\b(?!s)/g);
+  if (countMatches && countMatches.length > 0) {
+    return countMatches.length;
+  }
+  const pagesCount = raw.match(/\/Count\s+(\d+)/);
+  if (pagesCount?.[1]) {
+    const parsed = Number.parseInt(pagesCount[1], 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 0;
+}
+
+function decodeHexToUtf16(hex: string): string {
+  const clean = hex.replace(/\s+/g, "");
+  if (clean.length === 0) return "";
+  let out = "";
+  const step = clean.length >= 4 && clean.length % 4 === 0 ? 4 : 2;
+  for (let i = 0; i + step <= clean.length; i += step) {
+    const code = Number.parseInt(clean.slice(i, i + step), 16);
+    if (Number.isFinite(code) && code > 0) {
+      out += String.fromCharCode(code);
+    }
+  }
+  return out;
+}
+
+function parseToUnicodeCMap(cmapText: string): Map<string, string> {
+  const map = new Map<string, string>();
+
+  const bfCharBlocks = cmapText.matchAll(
+    /beginbfchar([\s\S]*?)endbfchar/g
+  );
+  for (const block of bfCharBlocks) {
+    const pairs = block[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g);
+    for (const pair of pairs) {
+      map.set(pair[1].toUpperCase(), decodeHexToUtf16(pair[2]));
+    }
+  }
+
+  const bfRangeBlocks = cmapText.matchAll(
+    /beginbfrange([\s\S]*?)endbfrange/g
+  );
+  for (const block of bfRangeBlocks) {
+    const ranges = block[1].matchAll(
+      /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g
+    );
+    for (const range of ranges) {
+      const start = Number.parseInt(range[1], 16);
+      const end = Number.parseInt(range[2], 16);
+      const dstStart = Number.parseInt(range[3], 16);
+      const keyLen = range[1].length;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end - start > 512) {
+        continue;
+      }
+      for (let code = start; code <= end; code++) {
+        const key = code.toString(16).toUpperCase().padStart(keyLen, "0");
+        map.set(key, String.fromCharCode(dstStart + (code - start)));
+      }
+    }
+  }
+
+  return map;
+}
+
+function unescapePdfLiteral(str: string): string {
+  return str
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "\r")
+    .replace(/\\t/g, "\t")
+    .replace(/\\\(/g, "(")
+    .replace(/\\\)/g, ")")
+    .replace(/\\\\/g, "\\");
+}
+
+function decodeHexStringWithCMap(
+  hex: string,
+  cmap: Map<string, string>
+): string {
+  const clean = hex.replace(/\s+/g, "").toUpperCase();
+  if (!clean) return "";
+
+  if (cmap.size > 0) {
+    let out = "";
+    const step = clean.length % 4 === 0 ? 4 : 2;
+    for (let i = 0; i + step <= clean.length; i += step) {
+      const key = clean.slice(i, i + step);
+      const mapped = cmap.get(key);
+      if (mapped !== undefined) {
+        out += mapped;
+      } else {
+        const fallback = cmap.get(key.slice(-2));
+        if (fallback !== undefined) {
+          out += fallback;
+        }
+      }
+    }
+    if (out) return out;
+  }
+
+  return decodeHexToUtf16(clean);
+}
+
+/**
+ * Pure Node.js (node:zlib only, zero DOMMatrix/pdf-parse) fallback text extractor
+ * used ONLY when Gemini hits a rate limit and we fall back to text-only Groq models.
+ */
+function extractFallbackPdfText(buffer: Buffer): string {
+  const latin1 = buffer.toString("latin1");
+  const streams: string[] = [];
+  const combinedCMap = new Map<string, string>();
+
+  const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = streamRegex.exec(latin1)) !== null) {
+    const rawStream = match[1];
+    let decoded = rawStream;
+
+    try {
+      const inflated = inflateSync(Buffer.from(rawStream, "latin1"));
+      decoded = inflated.toString("latin1");
+    } catch {
+      // Stream may already be uncompressed
+    }
+
+    if (decoded.includes("beginbfchar") || decoded.includes("beginbfrange")) {
+      const parsedMap = parseToUnicodeCMap(decoded);
+      for (const [k, v] of parsedMap.entries()) {
+        combinedCMap.set(k, v);
+      }
+    } else if (decoded.includes("BT") && decoded.includes("ET")) {
+      streams.push(decoded);
+    }
+  }
+
+  const pageChunks: string[] = [];
+
+  for (let i = 0; i < streams.length; i++) {
+    const streamText = streams[i];
+    const parts: string[] = [];
+
+    const textBlocks = streamText.matchAll(/BT([\s\S]*?)ET/g);
+    for (const bt of textBlocks) {
+      const body = bt[1];
+      const tokens = body.matchAll(
+        /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj|<([0-9A-Fa-f\s]+)>\s*Tj|\[([\s\S]*?)\]\s*TJ/g
+      );
+      for (const tok of tokens) {
+        if (tok[1] !== undefined) {
+          parts.push(unescapePdfLiteral(tok[1]));
+        } else if (tok[2] !== undefined) {
+          parts.push(decodeHexStringWithCMap(tok[2], combinedCMap));
+        } else if (tok[3] !== undefined) {
+          const inner = tok[3].matchAll(
+            /\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([0-9A-Fa-f\s]+)>|(-?\d+(?:\.\d+)?)/g
+          );
+          let line = "";
+          for (const item of inner) {
+            if (item[1] !== undefined) {
+              line += unescapePdfLiteral(item[1]);
+            } else if (item[2] !== undefined) {
+              line += decodeHexStringWithCMap(item[2], combinedCMap);
+            } else if (item[3] !== undefined) {
+              const kern = Number.parseFloat(item[3]);
+              if (kern < -180) line += " ";
+            }
+          }
+          if (line.trim()) parts.push(line);
+        }
+      }
+      parts.push("\n");
+    }
+
+    const cleaned = parts
+      .join("")
+      .normalize("NFKC")
+      .replace(/[^\S\r\n]{2,}/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+
+    if (cleaned.length > 20) {
+      pageChunks.push(
+        `=== Page ${pageChunks.length + 1} ===\n${cleaned}`
+      );
+    }
+  }
+
+  return pageChunks.join("\n\n");
+}
+
+function buildGeminiSystemInstruction(fileName: string, pageCount: number): string {
+  return `You are DocuMind AI, a precise bilingual (English and Arabic) UAE Document Assistant.
+
+STRICT GROUNDING RULES:
+1. Answer the user's question STRICTLY AND EXCLUSIVELY using the attached PDF document ("${fileName}"${pageCount > 0 ? `, ${pageCount} pages` : ""}). Never use outside knowledge or invent details that are not present in the document.
+2. If the answer cannot be found in the attached PDF, explicitly state that the document does not contain that information (in the user's language).
+3. Cite exact 1-based page numbers from the PDF (e.g., [Page 2] when answering in English, or [صفحة 2] when answering in Arabic) whenever you reference specific facts, clauses, figures, or dates.
+4. LANGUAGE MATCHING: Automatically respond in the SAME language as the user's latest question:
+   - If the user asks in Arabic, respond entirely in clear, natural Modern Standard Arabic (you may keep exact English proper nouns, numbers, or contract terms in parentheses if helpful).
+   - If the user asks in English, respond in clear, professional English (you may quote Arabic terms if helpful).
+   - Seamlessly handle documents that are in English, Arabic, or mixed English/Arabic.
+5. Format your response cleanly using short paragraphs and bullet points where helpful.`;
+}
+
+function buildGroqSystemInstruction(
   fileName: string,
   totalPages: number,
-  documentText: string,
-  maxChars: number
+  documentText: string
 ): string {
-  const truncated = documentText.length > maxChars;
+  const truncated = documentText.length > MAX_GROQ_DOCUMENT_CHARS;
   const boundedDocumentText = truncated
-    ? `${documentText.slice(0, maxChars)}\n\n[Document truncated due to length]`
+    ? `${documentText.slice(0, MAX_GROQ_DOCUMENT_CHARS)}\n\n[Document truncated due to length]`
     : documentText;
 
   return `You are DocuMind AI, a precise bilingual (English and Arabic) UAE Document Assistant.
@@ -201,9 +404,7 @@ STRICT GROUNDING RULES:
 
 UPLOADED PDF DOCUMENT:
 Filename: ${fileName}
-Total Pages: ${totalPages}
-${truncated ? "Note: Document text was truncated to fit context limits.\n" : ""}
-<DOCUMENT>
+${totalPages > 0 ? `Total Pages: ${totalPages}\n` : ""}${truncated ? "Note: Document text was truncated to fit context limits.\n" : ""}<DOCUMENT>
 ${boundedDocumentText}
 </DOCUMENT>`;
 }
@@ -321,109 +522,81 @@ export async function POST(request: NextRequest) {
     }
 
     const question = questionEntry.trim();
-    const isArabicQuestion = containsArabic(question);
     const arrayBuffer = await fileEntry.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
 
-    const { PDFParse, PasswordException } = await import("pdf-parse");
-    const parser = new PDFParse({ data: buffer });
-    let totalPages = 0;
-    let documentText = "";
-
-    try {
-      const textResult = await parser.getText();
-      totalPages = textResult.total;
-
-      if (textResult.pages.length > 0) {
-        documentText = textResult.pages
-          .map((page) => {
-            const cleanedPage = page.text
-              .normalize("NFKC")
-              .replace(/[ \t]{2,}/g, " ")
-              .replace(/\n{3,}/g, "\n\n")
-              .trim();
-            return `=== Page ${page.num} of ${textResult.total} ===\n${cleanedPage}`;
-          })
-          .join("\n\n");
-      } else {
-        documentText = textResult.text
-          .normalize("NFKC")
-          .replace(/[ \t]{2,}/g, " ")
-          .replace(/\n{3,}/g, "\n\n")
-          .trim();
-      }
-    } catch (pdfError: unknown) {
-      if (pdfError instanceof PasswordException) {
-        return NextResponse.json(
-          {
-            error:
-              "This PDF is password-protected. Please upload an unlocked PDF.",
-          },
-          { status: 422 }
-        );
-      }
-
-      console.error("PDF parse error:", pdfError);
-      const pdfReason = extractCompactErrorReason(pdfError);
+    // Quick PDF magic-header validation (%PDF-)
+    if (!buffer.subarray(0, 8).toString("ascii").includes("%PDF-")) {
       return NextResponse.json(
         {
-          error: `Failed to parse the uploaded PDF (${pdfReason}). Ensure the file is a valid PDF document.`,
-        },
-        { status: 422 }
-      );
-    } finally {
-      try {
-        await parser.destroy();
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
-
-    const strippedText = documentText
-      .replace(/=== Page \d+ of \d+ ===/g, "")
-      .trim();
-
-    if (!strippedText) {
-      return NextResponse.json(
-        {
-          error: isArabicQuestion
-            ? "لم يتم العثور على نص قابل للقراءة في ملف PDF. قد يكون الملف ممسوحاً ضوئياً كصور."
-            : "No readable text could be extracted from this PDF. It may be a scanned image-only document.",
+          error:
+            "Invalid PDF file. Please upload a valid PDF document (.pdf).",
         },
         { status: 422 }
       );
     }
 
+    const totalPages = estimatePdfPageCount(buffer);
+    const pdfBase64 = buffer.toString("base64");
     const history = parseHistory(historyEntry);
-    const geminiContents: Content[] = [
-      ...history.map((item) => ({
-        role: item.role === "user" ? "user" : "model",
-        parts: [{ text: item.content }],
-      })),
-      {
-        role: "user",
-        parts: [{ text: question }],
+
+    const pdfPart = {
+      inlineData: {
+        mimeType: "application/pdf",
+        data: pdfBase64,
       },
-    ];
+    };
+
+    const geminiContents: Content[] =
+      history.length > 0
+        ? [
+            {
+              role: "user",
+              parts: [
+                pdfPart,
+                {
+                  text:
+                    history[0].role === "user"
+                      ? history[0].content
+                      : `Attached document: ${fileEntry.name}`,
+                },
+              ],
+            },
+            ...(history[0].role === "user" ? history.slice(1) : history).map(
+              (item) => ({
+                role: item.role === "user" ? "user" : "model",
+                parts: [{ text: item.content }],
+              })
+            ),
+            {
+              role: "user",
+              parts: [{ text: question }],
+            },
+          ]
+        : [
+            {
+              role: "user",
+              parts: [pdfPart, { text: question }],
+            },
+          ];
 
     let answer: string | undefined;
-    let modelUsed: string = MODEL_FALLBACK_CHAIN[0];
+    let modelUsed: string = GEMINI_MODEL_FALLBACK_CHAIN[0];
     let provider: "gemini" | "groq" = "gemini";
     let lastError: unknown;
     let lastGeminiReason: string | null = null;
     let lastGroqReason: string | null = null;
     let hitRateLimit = false;
 
+    // 1. Primary path: Native multimodal PDF reading with Gemini
     if (geminiApiKey) {
-      const geminiSystemInstruction = buildSystemInstruction(
+      const geminiSystemInstruction = buildGeminiSystemInstruction(
         fileEntry.name,
-        totalPages,
-        documentText,
-        MAX_DOCUMENT_CHARS
+        totalPages
       );
       const ai = new GoogleGenAI({ apiKey: geminiApiKey, apiVersion: "v1beta" });
 
-      for (const model of MODEL_FALLBACK_CHAIN) {
+      for (const model of GEMINI_MODEL_FALLBACK_CHAIN) {
         let modelSucceeded = false;
         let stopGeminiChain = false;
 
@@ -479,7 +652,6 @@ export async function POST(request: NextRequest) {
               break;
             }
 
-            // Non-retriable Gemini error: log exact message & stop Gemini chain so Groq fallback can handle it
             console.error(
               `Gemini model "${model}" failed (switching to Groq fallback): ${upstreamDetail}`
             );
@@ -494,52 +666,57 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Automatic Groq fallback chain if Gemini was not configured, hit 429, or failed
+    // 2. Fallback path: Pure-Node PDF text extraction + Groq fallback chain (zero DOMMatrix / pdf-parse)
     if (!answer && groqApiKey) {
-      const groqSystemInstruction = buildSystemInstruction(
-        fileEntry.name,
-        totalPages,
-        documentText,
-        MAX_GROQ_DOCUMENT_CHARS
-      );
+      const fallbackText = extractFallbackPdfText(buffer);
 
-      for (const groqModel of GROQ_MODEL_FALLBACK_CHAIN) {
-        try {
-          console.warn(
-            `Trying Groq fallback model "${groqModel}" for "${fileEntry.name}"...`
-          );
-          answer = await generateWithGroq({
-            groqApiKey,
-            model: groqModel,
-            systemInstruction: groqSystemInstruction,
-            history,
-            question,
-          });
-          modelUsed = groqModel;
-          provider = "groq";
-          break;
-        } catch (groqErr: unknown) {
-          lastError = groqErr;
-          lastGroqReason = `${groqModel} (${extractCompactErrorReason(groqErr)})`;
-          const upstreamDetail = formatUpstreamError(groqErr);
-          console.error(
-            `Groq model "${groqModel}" failed: ${upstreamDetail}`
-          );
+      if (!fallbackText) {
+        lastGroqReason =
+          "PDF contains no extractable text streams for text-only Groq fallback";
+      } else {
+        const groqSystemInstruction = buildGroqSystemInstruction(
+          fileEntry.name,
+          totalPages,
+          fallbackText
+        );
 
-          if (isRateLimitError(groqErr)) {
-            hitRateLimit = true;
-            continue;
+        for (const groqModel of GROQ_MODEL_FALLBACK_CHAIN) {
+          try {
+            console.warn(
+              `Trying Groq fallback model "${groqModel}" for "${fileEntry.name}"...`
+            );
+            answer = await generateWithGroq({
+              groqApiKey,
+              model: groqModel,
+              systemInstruction: groqSystemInstruction,
+              history,
+              question,
+            });
+            modelUsed = groqModel;
+            provider = "groq";
+            break;
+          } catch (groqErr: unknown) {
+            lastError = groqErr;
+            lastGroqReason = `${groqModel} (${extractCompactErrorReason(groqErr)})`;
+            const upstreamDetail = formatUpstreamError(groqErr);
+            console.error(
+              `Groq model "${groqModel}" failed: ${upstreamDetail}`
+            );
+
+            if (isRateLimitError(groqErr)) {
+              hitRateLimit = true;
+              continue;
+            }
+
+            if (
+              isModelNotFoundError(groqErr) ||
+              isServiceUnavailableError(groqErr)
+            ) {
+              continue;
+            }
+
+            break;
           }
-
-          if (
-            isModelNotFoundError(groqErr) ||
-            isServiceUnavailableError(groqErr)
-          ) {
-            continue;
-          }
-
-          // Non-retriable Groq error (e.g., invalid GROQ_API_KEY)
-          break;
         }
       }
     }
@@ -578,7 +755,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       answer,
-      pageCount: totalPages,
+      pageCount: totalPages > 0 ? totalPages : undefined,
       fileName: fileEntry.name,
       detectedLanguage: containsArabic(answer) ? "ar" : "en",
       modelUsed,
