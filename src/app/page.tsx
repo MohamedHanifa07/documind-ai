@@ -949,30 +949,12 @@ export default function Home() {
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2.5 px-4 py-3 sm:gap-4 sm:px-6 sm:py-3.5">
           {/* Brand */}
           <div className="flex min-w-0 items-center gap-3">
-            <div
-              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border sm:h-10 sm:w-10 ${
-                isDark
-                  ? "border-[#E5C77B]/40 bg-gradient-to-br from-[#E5C77B] via-[#D4AF37] to-[#9E7F34] text-[#0E0E0E] shadow-[0_0_20px_rgba(212,175,55,0.28)]"
-                  : "border-[#B48A28]/40 bg-gradient-to-br from-[#E2C26B] via-[#D4AF37] to-[#A67D1E] text-[#FFFFFF] shadow-[0_4px_14px_rgba(180,138,40,0.26)]"
-              }`}
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth={2.2}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className="h-5 w-5"
-                aria-hidden="true"
-              >
-                <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
-                <polyline points="14 2 14 8 20 8" />
-                <path d="M9 15h6" />
-                <path d="M9 11h3" />
-              </svg>
-            </div>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/logo.png"
+              className="h-9 w-9 shrink-0 rounded-md object-contain bg-black border border-[#d4af37]/20 shadow-[0_0_16px_rgba(212,175,55,0.22)]"
+              alt="DocuMind AI"
+            />
             <div className="min-w-0">
               <h1
                 className={`truncate text-sm font-semibold tracking-tight sm:text-lg ${

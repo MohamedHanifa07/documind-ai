@@ -16,6 +16,16 @@ export const metadata: Metadata = {
   title: "DocuMind AI — Bilingual UAE Document Assistant",
   description:
     "Bilingual (English & Arabic) AI Document Chat assistant for analyzing PDF documents with page citations.",
+  icons: {
+    icon: [{ url: "/logo.png", type: "image/png" }],
+    shortcut: "/logo.png",
+    apple: [{ url: "/logo.png", sizes: "180x180", type: "image/png" }],
+  },
+  appleWebApp: {
+    capable: true,
+    title: "DocuMind AI",
+    statusBarStyle: "black-translucent",
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
