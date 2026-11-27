@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenAI, type Content } from "@google/genai";
-import { PDFParse, PasswordException } from "pdf-parse";
+
+export const maxDuration = 60;
 
 const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB
 const MAX_HISTORY_MESSAGES = 10;
@@ -324,6 +325,7 @@ export async function POST(request: NextRequest) {
     const arrayBuffer = await fileEntry.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
 
+    const { PDFParse, PasswordException } = await import("pdf-parse");
     const parser = new PDFParse({ data: buffer });
     let totalPages = 0;
     let documentText = "";
@@ -362,15 +364,19 @@ export async function POST(request: NextRequest) {
       }
 
       console.error("PDF parse error:", pdfError);
+      const pdfReason = extractCompactErrorReason(pdfError);
       return NextResponse.json(
         {
-          error:
-            "Failed to parse the uploaded PDF. Ensure the file is a valid PDF document.",
+          error: `Failed to parse the uploaded PDF (${pdfReason}). Ensure the file is a valid PDF document.`,
         },
         { status: 422 }
       );
     } finally {
-      await parser.destroy();
+      try {
+        await parser.destroy();
+      } catch {
+        // Ignore cleanup errors
+      }
     }
 
     const strippedText = documentText
@@ -612,12 +618,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    return NextResponse.json(
-      {
-        error:
-          "Unable to process your request right now. Please try again shortly.",
-      },
-      { status: 500 }
-    );
+    const fallbackMessage =
+      error instanceof Error && error.message
+        ? extractCompactErrorReason(error)
+        : "Unable to process your request right now. Please try again shortly.";
+
+    return NextResponse.json({ error: fallbackMessage }, { status: 500 });
   }
 }

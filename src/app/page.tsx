@@ -833,7 +833,14 @@ export default function Home() {
         body: formData,
       });
 
-      const data = (await response.json()) as {
+      const rawText = await response.text();
+      if (!rawText.trim()) {
+        throw new Error(
+          `Server returned an empty response (HTTP ${response.status} ${response.statusText || ""}).`.trim()
+        );
+      }
+
+      let data: {
         answer?: string;
         pageCount?: number;
         modelLabel?: string;
@@ -841,8 +848,30 @@ export default function Home() {
         error?: string;
       };
 
+      try {
+        data = JSON.parse(rawText) as {
+          answer?: string;
+          pageCount?: number;
+          modelLabel?: string;
+          modelUsed?: string;
+          error?: string;
+        };
+      } catch {
+        const plainPreview = rawText
+          .replace(/<[^>]+>/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 180);
+        throw new Error(
+          `Server returned a non-JSON response (HTTP ${response.status}): ${plainPreview || response.statusText || "Unexpected server error"}`
+        );
+      }
+
       if (!response.ok || !data.answer) {
-        throw new Error(data.error || "Failed to generate a response.");
+        throw new Error(
+          data.error ||
+            `Request failed with HTTP ${response.status}. Please try again.`
+        );
       }
 
       if (typeof data.pageCount === "number" && data.pageCount > 0) {
